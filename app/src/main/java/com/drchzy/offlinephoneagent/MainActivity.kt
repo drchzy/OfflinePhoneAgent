@@ -104,6 +104,11 @@ class MainActivity : ComponentActivity() {
         private set
     var detail by mutableStateOf<MovieDetail?>(null)
         private set
+    var loadingSource by mutableStateOf("")
+        private set
+    var sourceError by mutableStateOf("")
+        private set
+    private var sourceRevision = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -272,17 +277,23 @@ class MainActivity : ComponentActivity() {
     }
 
     fun openDetail(movie: MovieItem) {
+        sourceRevision++
+        loadingSource = ""
+        sourceError = ""
+        val revision = ++movieRequestRevision
         movieLoading = true
         movieMessage = "正在获取影片详情…"
         executor.execute {
             try {
                 val result = movieApi.detail(movie.id)
                 runOnUiThread {
+                    if (revision != movieRequestRevision) return@runOnUiThread
                     detail = result
                     movieLoading = false
                 }
             } catch (e: Exception) {
                 runOnUiThread {
+                    if (revision != movieRequestRevision) return@runOnUiThread
                     movieLoading = false
                     movieMessage = "加载详情失败：" + (e.message ?: "请重试")
                 }
@@ -290,7 +301,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun closeDetail() { detail = null }
+    fun closeDetail() {
+        sourceRevision++
+        loadingSource = ""
+        sourceError = ""
+        detail = null
+    }
+
+    fun loadSource(code: String, retry: Boolean = false) {
+        val current = detail ?: return
+        val line = current.lines.firstOrNull { it.code == code } ?: return
+        if ((!line.requiresList && !retry) || code.isBlank() || loadingSource == code) return
+        val revision = ++sourceRevision
+        val configRevision = movieRequestRevision
+        loadingSource = code
+        sourceError = ""
+        executor.execute {
+            val result = runCatching { movieApi.episodes(current.movie.id, line) }
+            runOnUiThread {
+                if (revision != sourceRevision || configRevision != movieRequestRevision ||
+                    detail?.movie?.id != current.movie.id) return@runOnUiThread
+                loadingSource = ""
+                result.onSuccess { loaded ->
+                    detail = detail?.let { d -> d.copy(lines = d.lines.map {
+                        if (it.code == code) loaded else it
+                    }) }
+                }.onFailure { sourceError = "剧集加载失败：" + (it.message ?: "网络错误") }
+            }
+        }
+    }
 
     fun play(episode: MovieEpisode, movieName: String) {
         movieLoading = true
@@ -326,6 +365,9 @@ class MainActivity : ComponentActivity() {
     fun getMovieSettings(): MovieSettings = movieApi.settings()
     fun saveMovieSettings(settings: MovieSettings) {
         movieApi.save(settings)
+        sourceRevision++
+        loadingSource = ""
+        sourceError = ""
         movieRequestRevision++
         movieLoading = false
         movies = emptyList()
@@ -1152,7 +1194,7 @@ private fun MoviePage(host: MainActivity) {
     val selected = host.detail
     if (selected != null) {
         DetailPage(selected, host::closeDetail, { ep -> host.play(ep, selected.movie.name) },
-            host.movieLoading)
+            host.movieLoading, host.loadingSource, host.sourceError, host::loadSource)
         return
     }
 
@@ -1332,7 +1374,10 @@ private fun MovieTile(item: MovieItem, onClick: () -> Unit) {
 }
 
 @Composable
-private fun DetailPage(detail: MovieDetail, onBack: () -> Unit, onPlay: (MovieEpisode) -> Unit, busy: Boolean) {
+private fun DetailPage(
+    detail: MovieDetail, onBack: () -> Unit, onPlay: (MovieEpisode) -> Unit, busy: Boolean,
+    loadingSource: String, sourceError: String, onLoadSource: (String, Boolean) -> Unit
+) {
     val local = LocalContext.current
     val historyVersion by MovieWatchHistory.revision.collectAsState()
     val recent = remember(detail.movie.id, historyVersion) {
@@ -1352,6 +1397,9 @@ private fun DetailPage(detail: MovieDetail, onBack: () -> Unit, onPlay: (MovieEp
     }
     var lineIndex by remember(detail.movie.id) { mutableIntStateOf(0) }
     val line = detail.lines.getOrNull(lineIndex)
+    LaunchedEffect(detail.movie.id, line?.code) {
+        line?.let { if (it.requiresList) onLoadSource(it.code, false) }
+    }
     var rangeIndex by remember(detail.movie.id, lineIndex) { mutableIntStateOf(0) }
     var episodesExpanded by remember(detail.movie.id, lineIndex, rangeIndex) { mutableStateOf(false) }
     var skipSettingsVisible by remember(detail.movie.id) { mutableStateOf(false) }
@@ -1466,17 +1514,27 @@ private fun DetailPage(detail: MovieDetail, onBack: () -> Unit, onPlay: (MovieEp
                     FilterChip(
                         selected = lineIndex == index,
                         onClick = { lineIndex = index },
-                        label = { Text(source.name + " · " + source.episodes.size + "集", maxLines = 1) }
+                        label = { Text(source.name + " · " + source.displayedCount + "集", maxLines = 1) }
                     )
                 }
             }
             Spacer(Modifier.height(12.dp))
             val allEpisodes = line?.episodes.orEmpty()
-            if (allEpisodes.isEmpty()) {
+            if (!line?.tips.isNullOrBlank()) {
+                Text(line?.tips.orEmpty(), color = Muted, fontSize = 12.sp)
+            }
+            if (loadingSource.isNotBlank() && loadingSource == line?.code) {
+                Text("正在获取该线路剧集…", color = Muted, fontSize = 12.sp)
+            } else if (allEpisodes.isEmpty() || (line != null && allEpisodes.size < line.total)) {
                 Text(
-                    "该播放线路没有返回剧集。可切换其他线路；如原站有剧集，请在网络日志查看详情接口返回结构。",
+                    if (sourceError.isNotBlank()) sourceError
+                    else if (allEpisodes.isEmpty()) "该线路暂无剧集"
+                    else "已加载 ${allEpisodes.size} / ${line?.total} 集",
                     color = Muted, fontSize = 12.sp
                 )
+                if (!line?.code.isNullOrBlank()) {
+                    TextButton(onClick = { line?.let { onLoadSource(it.code, true) } }) { Text("重新加载剧集") }
+                }
                 Spacer(Modifier.height(12.dp))
             }
             val rangeCount = (allEpisodes.size + 99) / 100
