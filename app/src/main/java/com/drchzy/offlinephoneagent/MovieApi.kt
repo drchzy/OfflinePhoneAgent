@@ -42,10 +42,21 @@ data class MovieEpisode(
     val ready: Boolean,
     val userAgent: String,
     val headers: Map<String, String>,
-    val needsParse: Boolean
+    val needsParse: Boolean,
+    val originalUrl: String = "",
+    val restricted: Boolean = false
 )
 
-data class MovieLine(val name: String, val code: String, val episodes: List<MovieEpisode>)
+data class MovieLine(
+    val name: String, val code: String, val episodes: List<MovieEpisode>,
+    val total: Int = episodes.size, val tips: String = "", val type: Int = 0,
+    val needsParse: Boolean = true, val userAgent: String = "",
+    val headers: Map<String, String> = emptyMap(), val listFetched: Boolean = false
+) {
+    val requiresList: Boolean
+        get() = code.isNotBlank() && !listFetched && (episodes.isEmpty() || episodes.size < total)
+    val displayedCount: Int get() = maxOf(total, episodes.size)
+}
 data class MovieDetail(val movie: MovieItem, val lines: List<MovieLine>)
 data class PlayAddress(val url: String, val userAgent: String, val headers: Map<String, String>)
 
@@ -423,8 +434,14 @@ class MovieApi(private val context: Context) {
         if (json != null) for (i in 0 until json.length()) {
             val h = json.optJSONObject(i) ?: continue
             val k = h.optString("key")
-            val v = h.optString("val", h.optString("value"))
-            if (k.isNotBlank()) result[k] = v
+            if (k.isNotBlank() && (h.has("val") || h.has("value"))) {
+                result[k] = h.optString("val", h.optString("value"))
+            } else {
+                for (name in h.keys()) {
+                    val value = h.opt(name)
+                    if (name.isNotBlank() && value is String) result[name] = value
+                }
+            }
         }
         return result
     }
@@ -493,8 +510,7 @@ class MovieApi(private val context: Context) {
             val name = line.optString("name").ifBlank { "线路 " + (i + 1) }
             val inheritedHeaders = headers(line.optJSONArray("player_headers"))
             val inheritedAgent = line.optString("player_user_agent")
-            val needParse = line.optBoolean("player_need_to_parse")
-            val episodes = mutableListOf<MovieEpisode>()
+            val needParse = line.optBoolean("player_need_to_parse", line.optBoolean("need_to_parse", true))
             var detectedField = "无"
             var arr: JSONArray? = null
             for (key in listOf("list", "episodes", "episode_list", "play_list", "play_urls", "urls", "data")) {
@@ -504,30 +520,14 @@ class MovieApi(private val context: Context) {
                     detectedField = key
                 }
             }
-            if (arr != null) for (j in 0 until arr.length()) {
-                val ep = when (val value = arr.opt(j)) {
-                    is JSONObject -> value
-                    is String -> episodeFromString(value)
-                    else -> null
-                } ?: continue
-                val episodeId = ep.optString("episode_id").ifBlank { ep.optString("id") }
-                val playUrl = ep.optString("play_url").ifBlank { ep.optString("url") }
-                if (episodeId.isBlank() && playUrl.isBlank()) continue
-                val title = ep.optString("episode_name").ifBlank {
-                    ep.optString("name").ifBlank { "第 " + (j + 1) + " 集" }
-                }
-                episodes.add(MovieEpisode(
-                    id = episodeId,
-                    name = title,
-                    url = playUrl,
-                    fromCode = ep.optString("from_code").ifBlank { code },
-                    ready = ep.optBoolean("ready_to_play", ep.optBoolean("ready", false)),
-                    userAgent = ep.optString("user_agent").ifBlank { inheritedAgent },
-                    headers = headers(ep.optJSONArray("headers")).ifEmpty { inheritedHeaders },
-                    needsParse = ep.optBoolean("need_to_parse", needParse)
-                ))
-            }
-            lines.add(MovieLine(name, code, episodes))
+            val metadata = MovieLine(
+                name = name, code = code, episodes = emptyList(),
+                total = line.optInt("total", 0).coerceAtLeast(0),
+                tips = line.optString("tips"), type = line.optInt("type", 0),
+                needsParse = needParse, userAgent = inheritedAgent, headers = inheritedHeaders
+            )
+            val episodes = decodeEpisodes(arr, metadata)
+            lines.add(metadata.copy(episodes = episodes))
             val rawType = line.opt(detectedField)?.javaClass?.simpleName ?: "missing"
             diagnostics.add(name + " (" + code + "): " + episodes.size +
                 " 集；字段=" + detectedField + "；结构=" + rawType)
@@ -543,17 +543,60 @@ class MovieApi(private val context: Context) {
         return MovieDetail(item(root), lines)
     }
 
+    private fun decodeEpisodes(arr: JSONArray?, line: MovieLine): List<MovieEpisode> {
+        if (arr == null) return emptyList()
+        val result = mutableListOf<MovieEpisode>()
+        for (j in 0 until arr.length()) {
+            val ep = when (val value = arr.opt(j)) {
+                is JSONObject -> value
+                is String -> episodeFromString(value)
+                else -> null
+            } ?: continue
+            val id = ep.optString("episode_id").ifBlank { ep.optString("id") }
+            val url = ep.optString("play_url").ifBlank { ep.optString("url") }
+            if (id.isBlank() && url.isBlank()) continue
+            val code = ep.optString("from_code").ifBlank { line.code }
+            if (line.code.isNotBlank() && code != line.code) continue
+            result.add(MovieEpisode(
+                id = id,
+                name = ep.optString("episode_name").ifBlank {
+                    ep.optString("name").ifBlank { "第 " + (j + 1) + " 集" }
+                },
+                url = url, fromCode = code,
+                ready = ep.optBoolean("ready_to_play"),
+                userAgent = ep.optString("user_agent").ifBlank { line.userAgent },
+                headers = line.headers + headers(ep.optJSONArray("headers")),
+                needsParse = line.needsParse,
+                originalUrl = ep.optString("originalUrl").ifBlank { ep.optString("original_url") },
+                restricted = line.type != 0 || ep.optBoolean("isPreviewUrl") ||
+                    ep.optBoolean("is_preview") || !ep.optBoolean("is_playable", true) ||
+                    !ep.optBoolean("is_free", true)
+            ))
+        }
+        return result
+    }
+
+    fun episodes(movieId: String, line: MovieLine): MovieLine {
+        require(movieId.isNotBlank() && line.code.isNotBlank()) { "缺少影片或线路标识" }
+        val raw = data(get("v1/movie_addr/list", mapOf("movie_id" to movieId, "from_code" to line.code)))
+        val array = episodeArray(raw) ?: error("线路剧集响应格式不正确")
+        val loaded = decodeEpisodes(array, line)
+        if (array.length() > 0 && loaded.isEmpty()) error("线路剧集与请求不匹配或格式不正确")
+        return line.copy(episodes = loaded, listFetched = true)
+    }
+
     fun playback(episode: MovieEpisode): PlayAddress {
-        if (episode.ready && !episode.needsParse && episode.url.startsWith("http")) {
+        require(!episode.restricted) { "此线路或剧集需要授权，请选择有权限的内容" }
+        if (!episode.needsParse && (episode.url.startsWith("https://") || episode.url.startsWith("http://"))) {
             return PlayAddress(episode.url, episode.userAgent, episode.headers)
         }
         val reply = data(get("v1/movie_addr/parse_url", mapOf(
             "from_code" to episode.fromCode,
-            "play_url" to episode.url,
+            "play_url" to episode.originalUrl.ifBlank { episode.url },
             "episode_id" to episode.id,
             "type" to "play"
         ))) as? JSONObject ?: error("无法解析播放地址")
-        if (!reply.optBoolean("is_playable", true) || !reply.optBoolean("is_free", true)) {
+        if (!reply.optBoolean("is_playable", true) || !reply.optBoolean("is_free", true) || reply.optBoolean("is_preview")) {
             error("该剧集目前不可直接播放，请使用有权限的账号或选择其他线路")
         }
         val url = reply.optString("play_url", reply.optString("url"))
