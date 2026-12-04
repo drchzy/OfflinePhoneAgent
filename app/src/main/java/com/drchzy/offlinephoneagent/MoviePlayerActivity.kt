@@ -227,6 +227,7 @@ class MoviePlayerActivity : ComponentActivity() {
         browseLineIndex = movieDetail?.lines?.indexOfFirst { it.code == lineCode }
             ?.takeIf { it >= 0 } ?: 0
         if (movieDetail == null) loadEpisodeList()
+        else if (movieDetail?.lines?.getOrNull(browseLineIndex)?.requiresList == true) selectLine(browseLineIndex)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -365,6 +366,7 @@ class MoviePlayerActivity : ComponentActivity() {
                     movieDetail = it
                     browseLineIndex = it.lines.indexOfFirst { line -> line.code == lineCode }
                         .takeIf { index -> index >= 0 } ?: 0
+                    if (it.lines.getOrNull(browseLineIndex)?.requiresList == true) selectLine(browseLineIndex)
                 }
                     .onFailure { errorText = "获取剧集失败：" + (it.message ?: "网络错误") }
             }
@@ -427,18 +429,43 @@ class MoviePlayerActivity : ComponentActivity() {
         return if (episode.isBlank()) name else "$name · $episode"
     }
 
-    fun selectLine(index: Int, startPlaying: Boolean = false) {
-        val list = movieDetail?.lines.orEmpty()
-        if (index !in list.indices) return
-        val previous = list.getOrNull(browseLineIndex)
+    fun selectLine(index: Int, startPlaying: Boolean = false, retry: Boolean = false) {
+        val detail = movieDetail ?: return
+        val list = detail.lines
+        if (index !in list.indices || loadingList || changingEpisode) return
+        val previous = list.firstOrNull { it.code == lineCode }
         val playingIndex = previous?.episodes?.indexOfFirst {
-            (it.id.isNotBlank() && it.id == episodeId) || it.name == episodeName
+            (episodeId.isNotBlank() && it.id == episodeId) || it.name == episodeName
         }?.coerceAtLeast(0) ?: 0
+        val target = list[index]
         browseLineIndex = index
-        if (startPlaying) {
-            val next = list[index].episodes.getOrNull(playingIndex)
-                ?: list[index].episodes.firstOrNull()
-            if (next != null) choose(next)
+        errorText = ""
+        fun playSelected(line: MovieLine) {
+            if (!startPlaying) return
+            val next = line.episodes.firstOrNull { it.name == episodeName }
+                ?: line.episodes.getOrNull(playingIndex) ?: line.episodes.firstOrNull()
+            if (next != null) choose(next) else errorText = "该线路暂无可选剧集"
+        }
+        if (!target.requiresList && !retry) {
+            playSelected(target)
+            return
+        }
+        if (target.code.isBlank()) return
+        loadingList = true
+        worker.execute {
+            val result = runCatching { MovieApi(applicationContext).episodes(detail.movie.id, target) }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                loadingList = false
+                if (movieDetail?.movie?.id != detail.movie.id || browseLineIndex != index) return@runOnUiThread
+                result.onSuccess { loaded ->
+                    movieDetail = movieDetail?.let { d -> d.copy(lines = d.lines.map {
+                        if (it.code == target.code) loaded else it
+                    }) }
+                    MoviePlaybackSession.detail = movieDetail
+                    playSelected(loaded)
+                }.onFailure { errorText = "线路剧集加载失败：" + (it.message ?: "网络错误") }
+            }
         }
     }
 
@@ -1437,6 +1464,10 @@ private fun EpisodeBrowser(
                     CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
                 } else if (host.movieDetail == null) {
                     TextButton(onClick = host::loadEpisodeList) {
+                        Text("重试", fontSize = 12.sp)
+                    }
+                } else if (currentLine != null && (episodes.isEmpty() || episodes.size < currentLine.total)) {
+                    TextButton(onClick = { host.selectLine(host.browseLineIndex, retry = true) }) {
                         Text("重试", fontSize = 12.sp)
                     }
                 }
