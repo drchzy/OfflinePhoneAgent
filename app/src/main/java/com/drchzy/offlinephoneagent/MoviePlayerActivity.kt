@@ -1480,7 +1480,7 @@ private fun EpisodeBrowser(
         if (episodes.isEmpty()) {
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 Text(
-                    if (host.loadingList) "正在加载剧集…" else "暂无可播放剧集",
+                    if (host.loadingList) "正在加载剧集…" else "该播放线路未返回剧集，请切换线路或重试",
                     color = HintPlayer, fontSize = 12.sp
                 )
             }

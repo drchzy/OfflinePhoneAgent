@@ -429,34 +429,117 @@ class MovieApi(private val context: Context) {
         return result
     }
 
+    /**
+     * Different playback providers may encode their episode collection as an array,
+     * a nested list/data object, or a JSON/legacy "episode$url#..." string.
+     * Do not copy the first provider's episodes to an empty provider.
+     */
+    private fun episodeArray(node: Any?, depth: Int = 0): JSONArray? {
+        if (depth > 5) return null
+        return when (node) {
+            is JSONArray -> node
+            is JSONObject -> {
+                var found: JSONArray? = null
+                for (key in listOf("list", "episodes", "episode_list", "items", "data", "play_list")) {
+                    found = episodeArray(node.opt(key), depth + 1)
+                    if (found != null && found.length() > 0) break
+                }
+                found
+            }
+            is String -> {
+                val source = node.trim()
+                when {
+                    source.startsWith("[") -> runCatching { JSONArray(source) }.getOrNull()
+                    source.startsWith("{") -> runCatching { JSONObject(source) }.getOrNull()
+                        ?.let { episodeArray(it, depth + 1) }
+                    source.contains("$") || source.startsWith("http", true) -> {
+                        JSONArray().apply {
+                            source.split("#").filter { it.isNotBlank() }.forEach { token ->
+                                val episode = episodeFromString(token)
+                                if (episode != null) put(episode)
+                            }
+                        }
+                    }
+                    else -> null
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun episodeFromString(value: String): JSONObject? {
+        val text = value.trim()
+        if (text.isBlank()) return null
+        if (text.startsWith("{")) return runCatching { JSONObject(text) }.getOrNull()
+        if (!text.contains("$") && !text.startsWith("http", true)) return null
+        val name = if (text.contains("$")) text.substringBefore("$") else ""
+        val url = if (text.contains("$")) text.substringAfter("$") else text
+        if (url.isBlank()) return null
+        return JSONObject()
+            .put("episode_name", name)
+            .put("play_url", url)
+            .put("ready_to_play", url.startsWith("http", true))
+    }
+
     fun detail(id: String): MovieDetail {
         val root = data(get("v1/movie/detail", mapOf("id" to id))) as? JSONObject
             ?: error("影片详情格式不正确")
         val lines = mutableListOf<MovieLine>()
+        val diagnostics = mutableListOf<String>()
         val sources = root.optJSONArray("play_from")
         if (sources != null) for (i in 0 until sources.length()) {
             val line = sources.optJSONObject(i) ?: continue
             val code = line.optString("code")
+            val name = line.optString("name").ifBlank { "线路 " + (i + 1) }
             val inheritedHeaders = headers(line.optJSONArray("player_headers"))
             val inheritedAgent = line.optString("player_user_agent")
             val needParse = line.optBoolean("player_need_to_parse")
             val episodes = mutableListOf<MovieEpisode>()
-            val arr = line.optJSONArray("list")
+            var detectedField = "无"
+            var arr: JSONArray? = null
+            for (key in listOf("list", "episodes", "episode_list", "play_list", "play_urls", "urls", "data")) {
+                val candidate = episodeArray(line.opt(key))
+                if (candidate != null && (arr == null || candidate.length() > arr.length())) {
+                    arr = candidate
+                    detectedField = key
+                }
+            }
             if (arr != null) for (j in 0 until arr.length()) {
-                val ep = arr.optJSONObject(j) ?: continue
+                val ep = when (val value = arr.opt(j)) {
+                    is JSONObject -> value
+                    is String -> episodeFromString(value)
+                    else -> null
+                } ?: continue
+                val episodeId = ep.optString("episode_id").ifBlank { ep.optString("id") }
+                val playUrl = ep.optString("play_url").ifBlank { ep.optString("url") }
+                if (episodeId.isBlank() && playUrl.isBlank()) continue
+                val title = ep.optString("episode_name").ifBlank {
+                    ep.optString("name").ifBlank { "第 " + (j + 1) + " 集" }
+                }
                 episodes.add(MovieEpisode(
-                    id = ep.optString("episode_id"),
-                    name = ep.optString("episode_name", "第 " + (j + 1) + " 集"),
-                    url = ep.optString("play_url"),
-                    fromCode = ep.optString("from_code", code),
-                    ready = ep.optBoolean("ready_to_play"),
-                    userAgent = ep.optString("user_agent", inheritedAgent),
+                    id = episodeId,
+                    name = title,
+                    url = playUrl,
+                    fromCode = ep.optString("from_code").ifBlank { code },
+                    ready = ep.optBoolean("ready_to_play", ep.optBoolean("ready", false)),
+                    userAgent = ep.optString("user_agent").ifBlank { inheritedAgent },
                     headers = headers(ep.optJSONArray("headers")).ifEmpty { inheritedHeaders },
-                    needsParse = needParse
+                    needsParse = ep.optBoolean("need_to_parse", needParse)
                 ))
             }
-            lines.add(MovieLine(line.optString("name", "线路 " + (i + 1)), code, episodes))
+            lines.add(MovieLine(name, code, episodes))
+            val rawType = line.opt(detectedField)?.javaClass?.simpleName ?: "missing"
+            diagnostics.add(name + " (" + code + "): " + episodes.size +
+                " 集；字段=" + detectedField + "；结构=" + rawType)
         }
+        MovieHttpLog.add(
+            "v1/movie/detail/episodes",
+            "PARSE v1/movie/detail id=" + id,
+            if (diagnostics.isEmpty()) "未发现播放线路；play_from 类型=" +
+                (root.opt("play_from")?.javaClass?.simpleName ?: "missing")
+            else diagnostics.joinToString("\n"),
+            null
+        )
         return MovieDetail(item(root), lines)
     }
 

@@ -1466,12 +1466,19 @@ private fun DetailPage(detail: MovieDetail, onBack: () -> Unit, onPlay: (MovieEp
                     FilterChip(
                         selected = lineIndex == index,
                         onClick = { lineIndex = index },
-                        label = { Text(source.name, maxLines = 1) }
+                        label = { Text(source.name + " · " + source.episodes.size + "集", maxLines = 1) }
                     )
                 }
             }
             Spacer(Modifier.height(12.dp))
             val allEpisodes = line?.episodes.orEmpty()
+            if (allEpisodes.isEmpty()) {
+                Text(
+                    "该播放线路没有返回剧集。可切换其他线路；如原站有剧集，请在网络日志查看详情接口返回结构。",
+                    color = Muted, fontSize = 12.sp
+                )
+                Spacer(Modifier.height(12.dp))
+            }
             val rangeCount = (allEpisodes.size + 99) / 100
             if (rangeCount > 1) {
                 Row(
