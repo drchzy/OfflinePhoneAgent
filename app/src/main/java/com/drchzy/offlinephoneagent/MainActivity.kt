@@ -78,6 +78,8 @@ private val Muted = Color(0xFF979997)
 class MainActivity : ComponentActivity() {
     private val executor = Executors.newFixedThreadPool(3)
     private val movieApi by lazy { MovieApi(applicationContext) }
+    // Save/switch invalidates in-flight old-source list responses.
+    private var movieRequestRevision = 0
 
     var loggedIn by mutableStateOf(false)
         private set
@@ -246,6 +248,7 @@ class MainActivity : ComponentActivity() {
 
     fun loadMovies(keyword: String = "") {
         if (movieLoading) return
+        val revision = movieRequestRevision
         movieLoading = true
         movieMessage = if (keyword.isBlank()) "正在加载精选影片…" else "正在搜索…"
         detail = null
@@ -253,12 +256,14 @@ class MainActivity : ComponentActivity() {
             try {
                 val result = if (keyword.isBlank()) movieApi.recommendations() else movieApi.search(keyword)
                 runOnUiThread {
+                    if (revision != movieRequestRevision) return@runOnUiThread
                     movies = result
                     movieLoading = false
                     movieMessage = if (result.isEmpty()) "暂无结果，请检查服务器或搜索其他关键词" else "共找到 " + result.size + " 部影片"
                 }
             } catch (e: Exception) {
                 runOnUiThread {
+                    if (revision != movieRequestRevision) return@runOnUiThread
                     movieLoading = false
                     movieMessage = e.message ?: "请求失败"
                 }
@@ -321,10 +326,13 @@ class MainActivity : ComponentActivity() {
     fun getMovieSettings(): MovieSettings = movieApi.settings()
     fun saveMovieSettings(settings: MovieSettings) {
         movieApi.save(settings)
+        movieRequestRevision++
+        movieLoading = false
         movies = emptyList()
         detail = null
-        movieMessage = "配置已保存，请刷新"
-        Toast.makeText(this, "Movie 设置已保存", Toast.LENGTH_SHORT).show()
+        movieMessage = "线路配置已保存，正在重新加载…"
+        loadMovies()
+        Toast.makeText(this, "Video 线路已保存并开始刷新", Toast.LENGTH_SHORT).show()
     }
 
     fun updateNow() { AppUpdater.checkForUpdate(this, silent = false) }
@@ -1630,6 +1638,32 @@ private fun SettingsPanel(
                     Text("深色模式", Modifier.weight(1f), fontSize = 14.sp)
                     Switch(checked = dark, onCheckedChange = { toggleTheme() })
                 }
+                Spacer(Modifier.height(14.dp))
+                Text("Video · 数据线路", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "选择主配置或线路 1～7，保存后自动解析接口地址并刷新影片列表。",
+                    fontSize = 11.sp, color = Muted, lineHeight = 17.sp
+                )
+                if (apiUrl.isNotBlank()) {
+                    Text("当前采用手动 API 地址；选择线路后将改用线路动态配置。",
+                        fontSize = 11.sp, color = Muted)
+                }
+                movieConfigSources.chunked(4).forEach { rowSources ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        rowSources.forEach { (label, uri) ->
+                            FilterChip(
+                                selected = configUrl == uri && apiUrl.isBlank(),
+                                onClick = { configUrl = uri; apiUrl = "" },
+                                label = { Text(label, fontSize = 10.sp, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(9.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -1711,11 +1745,11 @@ private fun SettingsPanel(
         },
         confirmButton = {
             TextButton(onClick = {
-                if (showAdvanced) {
+                if (showAdvanced || apiUrl != initial.baseUrl || configUrl != initial.configUrl) {
                     onSave(MovieSettings(apiUrl, configUrl, key, iv, hmac, rsaPublicKey))
                 }
                 onDismiss()
-            }) { Text(if (showAdvanced) "保存配置" else "完成") }
+            }) { Text("保存并应用") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )

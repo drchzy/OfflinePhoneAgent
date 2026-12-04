@@ -29,7 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** 文件中的备用 URL 仅作为手动请求预设；不会自动轮询或向结果地址提交数据。 */
-private val movieConfigSources = listOf(
+internal val movieConfigSources = listOf(
     "主配置" to "https://app-site.ecoliving168.com/domain_v5.json",
     "线路 1" to "https://beijing2.xstore.qihu.com/aiwork-feedback-meida/yyjnfnl2026-23696738-7c3c-4681-8e96-01290b6f2898.png",
     "线路 2" to "https://mt4hrewg.s3.ap-northeast-1.amazonaws.com/assets/assets/textb4.txt",
@@ -96,6 +96,24 @@ fun MovieDiagnosticsDialog(
                     maxLines = 3,
                     enabled = !loading
                 )
+                Spacer(Modifier.height(9.dp))
+                OutlinedButton(
+                    onClick = {
+                        val selectedUrl = requestUrl.trim()
+                        if (loading || !selectedUrl.startsWith("https://", ignoreCase = true)) return@OutlinedButton
+                        host.saveMovieSettings(host.getMovieSettings().copy(
+                            baseUrl = "",
+                            configUrl = selectedUrl
+                        ))
+                        Toast.makeText(context, "已保存数据线路，Video 正在刷新", Toast.LENGTH_SHORT).show()
+                        onDismiss()
+                    },
+                    enabled = !loading && requestUrl.trim().startsWith("https://", ignoreCase = true),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("保存当前线路并应用到 Video", fontSize = 12.sp)
+                }
                 Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = {

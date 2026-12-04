@@ -93,14 +93,22 @@ class MovieApi(private val context: Context) {
     )
 
     fun save(settings: MovieSettings) {
-        prefs.edit()
-            .putString("api_url", settings.baseUrl.trim())
-            .putString("config_url", settings.configUrl.trim())
+        val previous = settings()
+        val configUrl = settings.configUrl.trim().ifBlank { DEFAULT_CONFIG_URL }
+        val baseUrl = settings.baseUrl.trim()
+        val editor = prefs.edit()
+            .putString("api_url", baseUrl)
+            .putString("config_url", configUrl)
             .putString("aes_key", settings.aesKey.trim())
             .putString("aes_iv", settings.aesIv.trim())
             .putString("hmac_key", settings.hmacKey.trim())
             .putString("rsa_public_key", settings.rsaPublicKey.trim())
-            .apply()
+        if (previous.configUrl != configUrl || previous.baseUrl != baseUrl) {
+            editor.remove("resolved_url")
+                .remove("resolved_config_url")
+                .remove("resolved_at")
+        }
+        editor.apply()
     }
 
     /**
@@ -174,17 +182,35 @@ class MovieApi(private val context: Context) {
     fun resolveBaseUrl(): String {
         val current = settings()
         if (current.baseUrl.isNotBlank()) return normalise(current.baseUrl)
-        val cached = prefs.getString("resolved_url", "").orEmpty()
+        val cachedUrl = prefs.getString("resolved_url", "").orEmpty()
+        val cachedSource = prefs.getString("resolved_config_url", "").orEmpty()
+        val cachedAt = prefs.getLong("resolved_at", 0L)
+        val sameSource = cachedUrl.isNotBlank() && cachedSource == current.configUrl
+        val now = System.currentTimeMillis()
+        // Reuse a successful lookup briefly, but always refresh on a line switch.
+        if (sameSource && cachedAt > 0L && now - cachedAt in 0..300_000L) {
+            return normalise(cachedUrl)
+        }
         try {
-            val text = rawGet(current.configUrl)
-            val root = JSONObject(text)
-            val remote = root.optString("api_service").trim()
-            require(remote.startsWith("https://", true)) { "动态配置未返回有效 HTTPS api_service" }
-            prefs.edit().putString("resolved_url", remote).apply()
+            val response = MovieConfigDecoder.fetch(current.configUrl)
+            require(response.error == null && response.code in 200..299) {
+                response.error ?: "配置源 HTTP ${response.code}"
+            }
+            val remote = response.apiService.orEmpty()
+            require(remote.startsWith("https://", ignoreCase = true)) {
+                "所选线路未返回有效 HTTPS api_service"
+            }
+            prefs.edit()
+                .putString("resolved_url", remote)
+                .putString("resolved_config_url", current.configUrl)
+                .putLong("resolved_at", now)
+                .apply()
             return normalise(remote)
         } catch (e: Exception) {
-            if (cached.isNotBlank()) return normalise(cached)
-            throw IllegalStateException("未能读取 Movie 服务地址，请在设置中填写 API BaseURL：" + (e.message ?: ""), e)
+            if (sameSource) return normalise(cachedUrl)
+            throw IllegalStateException(
+                "所选线路无法获取 Video 服务地址：" + (e.message ?: "未知错误"), e
+            )
         }
     }
 
